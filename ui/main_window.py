@@ -1,3 +1,4 @@
+import ctypes
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
@@ -5,8 +6,6 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QComboBox, QSystemTrayIcon, QMenu,
     QMessageBox, QInputDialog, QHeaderView
 )
-from PySide6.QtGui import QIcon
-
 from keyboard_manager import KeyboardManager
 from profile_manager import ProfileManager
 from ui.remap_dialog import RemapDialog
@@ -32,20 +31,43 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ManageKey")
-        self.resize(820, 560)
-        self.setMinimumSize(680, 460)
+        self.resize(900, 610)
+        self.setMinimumSize(720, 500)
         self.setStyleSheet(STYLE)
 
         self.profiles = ProfileManager()
         self.manager = KeyboardManager()
         self.current_profile = "default"
-        self.mappings = self.profiles.load(self.current_profile)
+        raw = self.profiles.load(self.current_profile)
+        # Migrate v0.1's simple {"Caps Lock": "Esc"} format.
+        if isinstance(raw, dict):
+            self.rules = [
+                {"source_type": "keyboard", "source": k, "target_type": "keyboard",
+                 "target": v, "layout": "any"} for k, v in raw.items()
+            ]
+        else:
+            self.rules = raw if isinstance(raw, list) else []
         self.enabled = False
 
         self._build_ui()
         self._build_tray()
         self.refresh_table()
-        self.apply_mappings()
+        self.set_titlebar_dark()
+
+    def set_titlebar_dark(self):
+        # Windows 10/11 DWM dark title bar; fallback is harmless on unsupported builds.
+        try:
+            hwnd = int(self.winId())
+            value = ctypes.c_int(1)
+            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 20, ctypes.byref(value), ctypes.sizeof(value)
+            )
+            if result != 0:  # Older Windows 10 builds use attribute 19.
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, 19, ctypes.byref(value), ctypes.sizeof(value)
+                )
+        except Exception:
+            pass
 
     def _build_ui(self):
         central = QWidget()
@@ -76,18 +98,17 @@ class MainWindow(QMainWindow):
         self.profile_combo.setCurrentText(self.current_profile)
         self.profile_combo.currentTextChanged.connect(self.change_profile)
         profile_row.addWidget(self.profile_combo, 1)
-
         new_profile = QPushButton("＋ Новый профиль")
         new_profile.clicked.connect(self.create_profile)
         profile_row.addWidget(new_profile)
         root.addLayout(profile_row)
 
-        section = QLabel("Переназначения клавиш")
+        section = QLabel("Переназначения")
         section.setStyleSheet("font-size: 14pt; font-weight: 600;")
         root.addWidget(section)
 
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Исходная клавиша", "Заменить на"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Тип", "Источник", "Действие", "Раскладка"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -114,7 +135,7 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.toggle_btn)
         root.addLayout(buttons)
 
-        footer = QLabel("ManageKey · Переназначения действуют, пока приложение запущено.")
+        footer = QLabel("Переназначения работают глобально, пока ManageKey запущен.")
         footer.setObjectName("muted")
         root.addWidget(footer)
 
@@ -137,29 +158,32 @@ class MainWindow(QMainWindow):
         self.tray.show()
 
     def refresh_table(self):
-        self.table.setRowCount(len(self.mappings))
-        for row, (source, target) in enumerate(self.mappings.items()):
-            self.table.setItem(row, 0, QTableWidgetItem(source))
-            self.table.setItem(row, 1, QTableWidgetItem(target))
+        self.table.setRowCount(len(self.rules))
+        for row, rule in enumerate(self.rules):
+            source_type = "Мышь" if rule.get("source_type") == "mouse" else "Клавиатура"
+            target_type = "Мышь" if rule.get("target_type") == "mouse" else "Клавиатура"
+            layout_id = rule.get("layout", "any")
+            if layout_id == "any":
+                layout = "Любая"
+            elif layout_id.startswith("lang:"):
+                layout = f"Язык {layout_id.split(':', 1)[1]}"
+            else:
+                layout = layout_id
+            self.table.setItem(row, 0, QTableWidgetItem(f"{source_type} → {target_type}"))
+            self.table.setItem(row, 1, QTableWidgetItem(rule.get("source", "")))
+            self.table.setItem(row, 2, QTableWidgetItem(rule.get("target", "")))
+            self.table.setItem(row, 3, QTableWidgetItem(layout))
 
     def persist_and_apply(self):
-        self.profiles.save(self.mappings, self.current_profile)
+        self.profiles.save(self.rules, self.current_profile)
         if self.enabled:
             try:
-                self.manager.apply(self.mappings)
+                self.manager.apply(self.rules)
             except Exception as exc:
                 self.enabled = False
                 self.manager.clear()
-                self.update_status()
                 QMessageBox.critical(self, "Ошибка переназначения", str(exc))
         self.refresh_table()
-        self.update_status()
-
-    def apply_mappings(self):
-        # Load saved rules without activating them automatically.
-        # The user explicitly enables global remapping with the main button.
-        self.enabled = False
-        self.manager.clear()
         self.update_status()
 
     def update_status(self):
@@ -172,58 +196,69 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet("color: #e5b567; font-weight: 600;")
             self.toggle_btn.setText("Включить переназначения")
 
+    def warn_rule(self, rule):
+        source = rule["source"].lower()
+        target = rule["target"].lower()
+        sensitive = {"esc", "escape", "enter", "tab", "backspace", "delete",
+                     "win", "left windows", "right windows", "ctrl+alt+delete",
+                     "alt+f4", "alt+tab", "ctrl+shift+esc"}
+        mouse_rule = rule["source_type"] == "mouse" or rule["target_type"] == "mouse"
+        important = source in sensitive or target in sensitive or any(
+            token in source or token in target for token in ("ctrl+alt+delete", "alt+f4", "alt+tab")
+        )
+        if mouse_rule or important:
+            details = []
+            if mouse_rule:
+                details.append("Правило затрагивает кнопки мыши. Можно потерять привычное управление кликами.")
+            if important:
+                details.append("Правило затрагивает системную или важную клавишу/комбинацию.")
+            details.append("Некоторые защищённые сочетания Windows (например Ctrl+Alt+Delete) нельзя переназначить обычным приложением.")
+            return QMessageBox.warning(
+                self, "Важное предупреждение",
+                "\n\n".join(details) + "\n\nДобавить это правило?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            ) == QMessageBox.StandardButton.Yes
+        return True
+
     def add_mapping(self):
         dialog = RemapDialog(self)
         if dialog.exec():
-            source, target = dialog.values()
-            if not source or not target:
-                QMessageBox.warning(self, "Пустое значение", "Укажите обе клавиши.")
+            rule = dialog.values()
+            if not self.warn_rule(rule):
                 return
-            if source.lower() in (key.lower() for key in self.mappings):
-                QMessageBox.warning(self, "Дубликат", "Эта исходная клавиша уже переназначена.")
-                return
-            self.mappings[source] = target
+            self.rules.append(rule)
             self.persist_and_apply()
 
-    def selected_source(self):
+    def selected_row(self):
         row = self.table.currentRow()
-        if row < 0:
-            return None
-        item = self.table.item(row, 0)
-        return item.text() if item else None
+        return row if row >= 0 else None
 
     def edit_mapping(self):
-        source = self.selected_source()
-        if source is None:
-            QMessageBox.information(self, "Выбор переназначения", "Сначала выберите строку.")
+        row = self.selected_row()
+        if row is None:
+            QMessageBox.information(self, "Выбор", "Сначала выберите правило.")
             return
-        dialog = RemapDialog(self, source, self.mappings[source])
+        dialog = RemapDialog(self, self.rules[row])
         if dialog.exec():
-            new_source, new_target = dialog.values()
-            if not new_source or not new_target:
-                QMessageBox.warning(self, "Пустое значение", "Укажите обе клавиши.")
+            rule = dialog.values()
+            if not self.warn_rule(rule):
                 return
-            updated = {}
-            for old, target in self.mappings.items():
-                if old == source:
-                    updated[new_source] = new_target
-                else:
-                    updated[old] = target
-            self.mappings = updated
+            self.rules[row] = rule
             self.persist_and_apply()
 
     def remove_mapping(self):
-        source = self.selected_source()
-        if source is None:
-            QMessageBox.information(self, "Выбор переназначения", "Сначала выберите строку.")
+        row = self.selected_row()
+        if row is None:
+            QMessageBox.information(self, "Выбор", "Сначала выберите правило.")
             return
-        del self.mappings[source]
+        del self.rules[row]
         self.persist_and_apply()
 
     def toggle_enabled(self):
         try:
             self.enabled = not self.enabled
-            self.manager.set_enabled(self.enabled, self.mappings)
+            self.manager.set_enabled(self.enabled, self.rules)
             self.update_status()
         except Exception as exc:
             self.enabled = False
@@ -235,11 +270,15 @@ class MainWindow(QMainWindow):
         if not name or name == self.current_profile:
             return
         self.current_profile = name
-        self.mappings = self.profiles.load(name)
+        raw = self.profiles.load(name)
+        self.rules = [
+            {"source_type": "keyboard", "source": k, "target_type": "keyboard",
+             "target": v, "layout": "any"} for k, v in raw.items()
+        ] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
         self.refresh_table()
         if self.enabled:
             try:
-                self.manager.apply(self.mappings)
+                self.manager.apply(self.rules)
             except Exception as exc:
                 self.enabled = False
                 self.manager.clear()
@@ -251,9 +290,9 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         try:
-            self.profiles.save({}, name.strip())
+            self.profiles.save([], name.strip())
             self.current_profile = name.strip()
-            self.mappings = {}
+            self.rules = []
             self.profile_combo.blockSignals(True)
             self.profile_combo.clear()
             self.profile_combo.addItems(self.profiles.list_profiles())

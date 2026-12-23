@@ -1,46 +1,102 @@
+import threading
 import keyboard
+import mouse
+
 
 class KeyboardManager:
-    """Applies single-key remaps globally while this process is running."""
+    """Global keyboard/mouse remapping while ManageKey is running."""
 
     def __init__(self):
-        self._handles = {}
+        self._handles = []
+        self._lock = threading.RLock()
+        self._busy = False
+        self._enabled = False
+
+    def _send(self, target_type, target):
+        with self._lock:
+            if self._busy:
+                return
+            self._busy = True
+        try:
+            if target_type == "keyboard":
+                keyboard.send(target)
+            elif target_type == "mouse":
+                mouse.click(target)
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def _layout_matches(self, expected):
+        if not expected or expected == "any":
+            return True
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            pid = ctypes.c_ulong()
+            tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            hkl = user32.GetKeyboardLayout(tid)
+            lang_id = hkl & 0xFFFF
+            if expected.startswith("lang:"):
+                return lang_id == int(expected.split(":", 1)[1], 16)
+            language = {
+                "en": {0x0409, 0x0809, 0x0C09, 0x1009, 0x1409},
+                "ru": {0x0419},
+                "uk": {0x0422},
+            }
+            return lang_id in language.get(expected, set())
+        except Exception:
+            return False
+
+    def apply(self, rules):
+        self.clear()
+        for rule in rules:
+            source_type = rule.get("source_type", "keyboard")
+            source = rule.get("source", "").strip().lower()
+            target_type = rule.get("target_type", "keyboard")
+            target = rule.get("target", "").strip().lower()
+            layout = rule.get("layout", "any")
+
+            if not source or not target:
+                continue
+
+            def callback(*_args, st=target_type, dst=target, lay=layout):
+                if self._layout_matches(lay):
+                    self._send(st, dst)
+
+            try:
+                if source_type == "keyboard":
+                    handle = keyboard.add_hotkey(
+                        source, callback, suppress=True, trigger_on_release=False
+                    )
+                    self._handles.append(("keyboard", handle))
+                elif source_type == "mouse":
+                    handle = mouse.on_button(
+                        callback, buttons=(source,), types=("down",), suppress=True
+                    )
+                    self._handles.append(("mouse", handle))
+            except Exception as exc:
+                self.clear()
+                raise RuntimeError(
+                    f"Не удалось применить правило «{source} → {target}»: {exc}"
+                ) from exc
         self._enabled = True
 
-    @staticmethod
-    def normalize(name: str) -> str:
-        return name.strip().lower()
-
-    def apply(self, mappings: dict):
-        self.clear()
-        if not self._enabled:
-            return
-
-        for source, target in mappings.items():
-            source = self.normalize(source)
-            target = self.normalize(target)
-            if not source or not target or source == target:
-                continue
-            try:
-                handle = keyboard.remap_key(source, target)
-                self._handles[source] = handle
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Не удалось переназначить «{source}» на «{target}»: {exc}"
-                ) from exc
-
     def clear(self):
-        for handle in list(self._handles.values()):
+        for kind, handle in self._handles:
             try:
-                keyboard.unhook(handle)
+                if kind == "keyboard":
+                    keyboard.remove_hotkey(handle)
+                else:
+                    mouse.unhook(handle)
             except Exception:
                 pass
         self._handles.clear()
+        self._enabled = False
 
-    def set_enabled(self, enabled: bool, mappings: dict):
-        self._enabled = enabled
+    def set_enabled(self, enabled, rules):
         if enabled:
-            self.apply(mappings)
+            self.apply(rules)
         else:
             self.clear()
 

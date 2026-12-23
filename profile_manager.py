@@ -8,7 +8,7 @@ class ProfileManager:
     def __init__(self):
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         if not DEFAULT_PROFILE.exists():
-            self.save({"Caps Lock": "Esc"}, "default")
+            self.save([], "default")
 
     def profile_path(self, name: str) -> Path:
         safe = "".join(c for c in name if c.isalnum() or c in ("-", "_", " ")).strip()
@@ -22,16 +22,14 @@ class ProfileManager:
     def load(self, name="default"):
         path = self.profile_path(name)
         if not path.exists():
-            return {}
+            return []
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-        mappings = data.get("mappings", {})
-        if not isinstance(mappings, dict):
-            raise ValueError("Некорректный формат профиля.")
+        mappings = data.get("mappings", [])
         return mappings
 
     def save(self, mappings, name="default"):
         path = self.profile_path(name)
-        data = {"version": 1, "mappings": mappings}
+        data = {"version": 2, "mappings": mappings}
         with path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
