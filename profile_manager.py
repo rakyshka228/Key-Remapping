@@ -25,8 +25,20 @@ class ProfileManager:
             return []
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-        mappings = data.get("mappings", [])
-        return mappings
+        # Поддерживаем текущий формат, старый список и legacy-словарь
+        # {"Caps Lock": "Esc"}, который конвертируется в MainWindow.
+        if isinstance(data, list):
+            return data
+        if not isinstance(data, dict):
+            raise ValueError(f"Профиль «{name}» должен быть JSON-объектом или списком.")
+
+        if "mappings" in data:
+            mappings = data.get("mappings", [])
+            if not isinstance(mappings, list):
+                raise ValueError(f"В профиле «{name}» поле mappings должно быть списком.")
+            return [item for item in mappings if isinstance(item, dict)]
+
+        return data
 
     def save(self, mappings, name="default"):
         path = self.profile_path(name)

@@ -1,4 +1,12 @@
 {
     "version": 2,
-    "mappings": []
+    "mappings": [
+        {
+            "source_type": "keyboard",
+            "source": "x",
+            "target_type": "keyboard",
+            "target": "win+ctrl+t",
+            "layout": "any"
+        }
+    ]
 }
